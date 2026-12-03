@@ -469,7 +469,7 @@ public class UaUserLayer {
 				reason = "el destino esta ocupado o ha rechazado la llamada";
 				break;
 			case 503:
-				reason = "el proxy esta ocupado con otra llamada";
+				reason = "el proxy no puede atenderla (ocupado con otra llamada o rechazada por un servicio)";
 				break;
 			default:
 				reason = "error";
@@ -598,6 +598,7 @@ public class UaUserLayer {
 		if (callState == CallState.IN_CALL && ack.getCallId().equals(currentCallId)) {
 			callConfirmed = true;
 			System.out.println("ACK recibido: llamada confirmada");
+			prompt(); // aqui no hay ningun comando de teclado en curso que vuelva a mostrar el menu
 		} else {
 			System.err.println("Unexpected message, throwing away");
 		}
