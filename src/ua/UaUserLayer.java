@@ -33,6 +33,13 @@ import mensajesSIP.SDPMessage;
  * Lleva el estado de la llamada tal como lo ve el usuario (CallState), que no
  * es lo mismo que el estado de la transaccion INVITE: la transaccion termina
  * con el 200 OK, pero la llamada sigue hasta que alguien cuelga.
+ *
+ * Hilos: el teclado, la red y los temporizadores usan un unico cerrojo, el de la
+ * capa de transaccion. La red y los temporizadores de la transaccion ya entran
+ * con el; el teclado y el temporizador de 10 s lo cogen aqui. Asi cada evento
+ * (un comando, un mensaje, un temporizador) se procesa entero antes que el
+ * siguiente: nadie puede cambiar el estado de la llamada entre que otro lo mira
+ * y lo cambia. Con un solo cerrojo tampoco puede haber interbloqueos.
  */
 public class UaUserLayer {
 
@@ -87,6 +94,10 @@ public class UaUserLayer {
 	private Timer answerTimer = null;
 	/** Call-ID de la llamada establecida; null si no hay ninguna. */
 	private volatile String currentCallId = null;
+	/** Llamado: numero de CSeq del INVITE aceptado. El ACK del 200 lo repite. */
+	private volatile String callInviteCSeq = null;
+	/** Numero de CSeq de nuestro BYE. Su 200 OK lo repite. */
+	private volatile String byeCSeq = null;
 	/**
 	 * true cuando la llamada esta activa: para el llamante, al recibir el 200 OK;
 	 * para el llamado, al recibir el ACK. Solo entonces se puede colgar con BYE.
@@ -155,7 +166,11 @@ public class UaUserLayer {
 	public void startListeningKeyboard() {
 		try (Scanner scanner = new Scanner(System.in)) {
 			while (true) {
-				prompt();
+				// El cerrojo no se coge mientras se espera una linea: entonces la red
+				// y los temporizadores no podrian avanzar.
+				synchronized (transactionLayer) {
+					prompt();
+				}
 				if (!scanner.hasNextLine()) {
 					System.out.println();
 					System.out.println("Entrada de teclado cerrada: finalizando el UA");
@@ -163,7 +178,9 @@ public class UaUserLayer {
 				}
 				String line = scanner.nextLine().trim();
 				if (!line.isEmpty()) {
-					command(line);
+					synchronized (transactionLayer) {
+						command(line);
+					}
 				}
 			}
 		} catch (Exception e) {
@@ -338,6 +355,12 @@ public class UaUserLayer {
 			System.out.println("Solo se soporta una llamada simultaneamente");
 			return;
 		}
+		// Tras un error la llamada ya esta en IDLE, pero su transaccion INVITE sigue
+		// un momento en Completed. Hasta que termine no se puede empezar otra.
+		if (!transactionLayer.isInviteIdle()) {
+			System.out.println("La llamada anterior aun se esta cerrando: espera un momento y repite el INVITE");
+			return;
+		}
 		String target = parts[1];
 		callState = CallState.OUTGOING;
 
@@ -376,7 +399,13 @@ public class UaUserLayer {
 		inviteMessage.setContentLength(sdp.toStringMessage().getBytes().length);
 		inviteMessage.setSdp(sdp);
 
-		transactionLayer.call(inviteMessage);
+		// Normalmente commandInvite() ya lo ha comprobado; esto cubre el INVITE que
+		// sale tras volver a registrarse, que se envia mas tarde.
+		if (!transactionLayer.call(inviteMessage)) {
+			System.out.println("No se puede llamar: la llamada anterior aun se esta cerrando");
+			callState = CallState.IDLE;
+			prompt();
+		}
 	}
 
 	/** Llamante: el destino esta sonando (ha llegado un 180 Ringing). */
@@ -493,8 +522,9 @@ public class UaUserLayer {
 	 * Llamado: llega un INVITE estando libres. El terminal suena (180 Ringing),
 	 * se arrancan los 10 s para contestar y se pregunta S o N.
 	 *
-	 * No es synchronized a proposito: lo llama el hilo de red, que ya tiene
-	 * bloqueada la capa de transaccion, y asi no puede cruzarse con el teclado.
+	 * No es synchronized: lo llama el hilo de red, que ya tiene el cerrojo de la
+	 * capa de transaccion, el mismo que coge el teclado para cada comando. Asi no
+	 * puede cruzarse con un INVITE que se este tecleando en ese momento.
 	 */
 	public void onInviteReceived(InviteMessage inviteMessage) throws IOException {
 		incomingInvite = inviteMessage;
@@ -519,7 +549,7 @@ public class UaUserLayer {
 	}
 
 	/** El usuario descuelga (S): se guardan los datos de la llamada y se responde 200 OK con SDP. */
-	private synchronized void acceptCall() throws IOException {
+	private void acceptCall() throws IOException {
 		if (callState != CallState.INCOMING) {
 			return;
 		}
@@ -527,6 +557,7 @@ public class UaUserLayer {
 		System.out.println("Llamada aceptada");
 		InviteMessage invite = incomingInvite;
 		currentCallId = invite.getCallId();
+		callInviteCSeq = invite.getcSeqNumber();
 		// Somos el llamado: nosotros somos el To del INVITE y el otro extremo, el From.
 		// Por eso, si colgamos nosotros, el BYE sale con To y From invertidos.
 		localUri = invite.getToUri();
@@ -544,7 +575,7 @@ public class UaUserLayer {
 	}
 
 	/** El usuario rechaza la llamada (N): 486 Busy Here. */
-	private synchronized void rejectCall() throws IOException {
+	private void rejectCall() throws IOException {
 		if (callState != CallState.INCOMING) {
 			return;
 		}
@@ -560,7 +591,9 @@ public class UaUserLayer {
 		answerTimer.schedule(new TimerTask() {
 			@Override
 			public void run() {
-				onAnswerTimeout();
+				synchronized (transactionLayer) {
+					onAnswerTimeout();
+				}
 			}
 		}, ANSWER_TIMEOUT_MS);
 	}
@@ -573,7 +606,7 @@ public class UaUserLayer {
 	}
 
 	/** Han pasado 10 s sin que el usuario conteste: 408 Request Timeout. */
-	private synchronized void onAnswerTimeout() {
+	private void onAnswerTimeout() {
 		if (callState != CallState.INCOMING) {
 			return; // el usuario contesto justo a tiempo
 		}
@@ -593,9 +626,14 @@ public class UaUserLayer {
 		callState = newState;
 	}
 
-	/** Llamado: llega el ACK del 200 y la llamada queda activa. Un ACK de otra llamada se descarta. */
+	/**
+	 * Llamado: llega el ACK del 200 y la llamada queda activa. Tiene que ser de
+	 * esta llamada (Call-ID) y del INVITE que aceptamos (mismo numero de CSeq,
+	 * metodo ACK); cualquier otro se descarta.
+	 */
 	public void onAckReceived(ACKMessage ack) {
-		if (callState == CallState.IN_CALL && ack.getCallId().equals(currentCallId)) {
+		if (callState == CallState.IN_CALL && ack.getCallId().equals(currentCallId)
+				&& ack.getcSeqNumber().equals(callInviteCSeq) && "ACK".equals(ack.getcSeqStr())) {
 			callConfirmed = true;
 			System.out.println("ACK recibido: llamada confirmada");
 			prompt(); // aqui no hay ningun comando de teclado en curso que vuelva a mostrar el menu
@@ -619,6 +657,7 @@ public class UaUserLayer {
 			return;
 		}
 		ByeMessage bye = buildBye();
+		byeCSeq = bye.getcSeqNumber();
 		// El 200 OK del BYE se espera sin limite: no hay temporizador ni reenvio,
 		// porque el enunciado no define maquina de estados para el BYE.
 		callState = CallState.HANGING_UP; // antes de enviar: el 200 OK puede llegar enseguida
@@ -676,9 +715,14 @@ public class UaUserLayer {
 		prompt();
 	}
 
-	/** Llega el 200 OK de nuestro BYE y la llamada termina. Hasta entonces seguimos en HANGING_UP. */
+	/**
+	 * Llega el 200 OK de nuestro BYE y la llamada termina. Hasta entonces seguimos
+	 * en HANGING_UP. Tiene que ser de esta llamada (Call-ID) y de nuestro BYE
+	 * (mismo numero de CSeq); cualquier otro se descarta.
+	 */
 	public void onByeOk(OKMessage ok) {
-		if (callState != CallState.HANGING_UP || !ok.getCallId().equals(currentCallId)) {
+		if (callState != CallState.HANGING_UP || !ok.getCallId().equals(currentCallId)
+				|| !ok.getcSeqNumber().equals(byeCSeq)) {
 			System.err.println("Unexpected message, throwing away");
 			return;
 		}
@@ -692,6 +736,8 @@ public class UaUserLayer {
 		// stopVitextClient(); // vitext desactivado
 		// stopVitextServer(); // vitext desactivado
 		currentCallId = null;
+		callInviteCSeq = null;
+		byeCSeq = null;
 		callConfirmed = false;
 		remoteContact = null;
 		route = null;
@@ -807,6 +853,10 @@ public class UaUserLayer {
 	// CSeq
 	// =========================================================================
 
+	/**
+	 * Siguiente numero de CSeq. Es synchronized porque el primer REGISTER lo pide
+	 * el hilo principal al arrancar, fuera del cerrojo de la capa de transaccion.
+	 */
 	private synchronized String nextCSeq() {
 		cSeq++;
 		return String.valueOf(cSeq);

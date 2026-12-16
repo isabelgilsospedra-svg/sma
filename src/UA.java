@@ -1,3 +1,7 @@
+import java.net.BindException;
+import java.net.InetAddress;
+import java.net.UnknownHostException;
+
 import ua.UaUserLayer;
 
 /**
@@ -6,6 +10,9 @@ import ua.UaUserLayer;
  * Comprueba los seis argumentos y crea la capa de usuario, que a su vez crea la
  * de transaccion y la de transporte. Despues reparte el trabajo en dos hilos:
  * uno escucha la red y el principal se queda leyendo comandos del teclado.
+ *
+ * Un argumento incorrecto no debe acabar en una excepcion: se dice cual esta mal
+ * y por que, se muestra el uso y el UA termina con codigo 1.
  */
 public class UA {
 	private static final String USAGE = "Uso: java UA usuarioSIP puertoescuchaUA IPProxy puertoescuchaProxy debug(true/false) tiempo_registro";
@@ -26,13 +33,20 @@ public class UA {
 			System.err.println(USAGE);
 			System.exit(1);
 		}
-		int listenPort = Integer.parseInt(args[1]);
+		int listenPort = parsePort(args[1], "puertoescuchaUA");
 		String proxyAddress = args[2];
-		int proxyPort = Integer.parseInt(args[3]);
+		checkAddress(proxyAddress);
+		int proxyPort = parsePort(args[3], "puertoescuchaProxy");
 		boolean debug = parseBoolean(args[4]);
-		int registerTime = Integer.parseInt(args[5]);
+		int registerTime = parsePositiveInt(args[5], "tiempo_registro");
 
-		UaUserLayer userLayer = new UaUserLayer(sipUser, listenPort, proxyAddress, proxyPort, debug, registerTime);
+		UaUserLayer userLayer = null;
+		try {
+			userLayer = new UaUserLayer(sipUser, listenPort, proxyAddress, proxyPort, debug, registerTime);
+		} catch (BindException e) {
+			// El puerto es valido pero ya lo usa otro programa, normalmente otro UA abierto.
+			fail("El puerto " + listenPort + " ya esta en uso: elige otro puertoescuchaUA");
+		}
 
 		// Hilo de red: recibe los mensajes SIP y se los pasa a la capa de transaccion.
 		new Thread(userLayer::startListeningNetwork, "red-sip").start();
@@ -53,9 +67,54 @@ public class UA {
 		if (value.equalsIgnoreCase("false")) {
 			return false;
 		}
-		System.err.println("El parametro debug solo puede ser true o false (recibido: " + value + ")");
+		fail("El parametro debug solo puede ser true o false (recibido: " + value + ")");
+		return false; // no se llega aqui: fail() termina el programa
+	}
+
+	/** Lee un puerto UDP: un numero entre 1 y 65535. Si no lo es, el UA termina. */
+	private static int parsePort(String value, String name) {
+		try {
+			int port = Integer.parseInt(value);
+			if (port >= 1 && port <= 65535) {
+				return port;
+			}
+		} catch (NumberFormatException e) {
+			// se trata igual que un numero fuera de rango
+		}
+		fail("El parametro " + name + " debe ser un numero entre 1 y 65535 (recibido: " + value + ")");
+		return 0; // no se llega aqui
+	}
+
+	/** Lee un numero entero mayor que 0, como el tiempo de registro en segundos. */
+	private static int parsePositiveInt(String value, String name) {
+		try {
+			int number = Integer.parseInt(value);
+			if (number > 0) {
+				return number;
+			}
+		} catch (NumberFormatException e) {
+			// se trata igual que un numero no positivo
+		}
+		fail("El parametro " + name + " debe ser un numero entero mayor que 0 (recibido: " + value + ")");
+		return 0; // no se llega aqui
+	}
+
+	/**
+	 * Comprueba que la direccion del proxy es una IP o un nombre que se puede
+	 * resolver. Si no, el primer REGISTER fallaria al enviarse.
+	 */
+	private static void checkAddress(String address) {
+		try {
+			InetAddress.getByName(address);
+		} catch (UnknownHostException e) {
+			fail("El parametro IPProxy no es una direccion valida (recibido: " + address + ")");
+		}
+	}
+
+	/** Error de uso: explica que esta mal, muestra el uso correcto y termina con codigo 1. */
+	private static void fail(String message) {
+		System.err.println(message);
 		System.err.println(USAGE);
 		System.exit(1);
-		return false; // no se llega aqui: System.exit termina el programa
 	}
 }

@@ -56,6 +56,11 @@ public class ProxyTransactionLayer {
 	private InviteState stateB = InviteState.IDLE;
 	/** Call-ID del INVITE que se esta procesando. */
 	private String inviteCallId = null;
+	/**
+	 * Numero de CSeq del INVITE que se esta procesando. El proxy no lo cambia al
+	 * reenviar el INVITE, asi que identifica la transaccion tanto con A como con B.
+	 */
+	private String inviteCSeq = null;
 
 	/** Donde esta A (la primera Via de su INVITE). */
 	private String addressA = null;
@@ -80,6 +85,10 @@ public class ProxyTransactionLayer {
 	 * Vale null si no hay ninguna.
 	 */
 	private String callInProgressId = null;
+	/** Loose routing: numero de CSeq del INVITE de la llamada establecida. El ACK del 200 lo repite. */
+	private String callInProgressCSeq = null;
+	/** Loose routing: numero de CSeq del BYE reenviado. Su 200 OK lo repite. */
+	private String byeCSeq = null;
 	/** Loose routing: URI del llamante, para saber hacia que lado reenviar el BYE. */
 	private String callerUri = null;
 	/** Loose routing: espera maxima del 200 OK de un BYE reenviado (15 s). */
@@ -115,16 +124,18 @@ public class ProxyTransactionLayer {
 			onByeOk((OKMessage) sipMessage);
 		} else if (sipMessage instanceof RingingMessage) {
 			RingingMessage ringing = (RingingMessage) sipMessage;
-			onResponseFromB(ringing, ringing.getCallId(), ringing.getVias(), 180);
+			onResponseFromB(ringing, ringing.getCallId(), ringing.getcSeqNumber(), ringing.getcSeqStr(),
+					ringing.getVias(), 180);
 		} else if (sipMessage instanceof OKMessage && "INVITE".equals(((OKMessage) sipMessage).getcSeqStr())) {
 			OKMessage ok = (OKMessage) sipMessage;
-			onResponseFromB(ok, ok.getCallId(), ok.getVias(), 200);
+			onResponseFromB(ok, ok.getCallId(), ok.getcSeqNumber(), ok.getcSeqStr(), ok.getVias(), 200);
 		} else if (sipMessage instanceof BusyHereMessage) {
 			BusyHereMessage busy = (BusyHereMessage) sipMessage;
-			onResponseFromB(busy, busy.getCallId(), busy.getVias(), 486);
+			onResponseFromB(busy, busy.getCallId(), busy.getcSeqNumber(), busy.getcSeqStr(), busy.getVias(), 486);
 		} else if (sipMessage instanceof RequestTimeoutMessage) {
 			RequestTimeoutMessage timeout = (RequestTimeoutMessage) sipMessage;
-			onResponseFromB(timeout, timeout.getCallId(), timeout.getVias(), 408);
+			onResponseFromB(timeout, timeout.getCallId(), timeout.getcSeqNumber(), timeout.getcSeqStr(),
+					timeout.getVias(), 408);
 		} else {
 			System.err.println("Unexpected message, throwing away");
 		}
@@ -161,14 +172,15 @@ public class ProxyTransactionLayer {
 	 * <li>Si B repite el error estando ya en Completed, es que nuestro ACK se perdio: se reenvia.</li>
 	 * </ul>
 	 */
-	private void onResponseFromB(SIPMessage response, String callId, ArrayList<String> vias, int code)
-			throws IOException {
-		if (code >= 300 && stateB == InviteState.COMPLETED && callId.equals(inviteCallId)) {
+	private void onResponseFromB(SIPMessage response, String callId, String cSeqNumber, String cSeqMethod,
+			ArrayList<String> vias, int code) throws IOException {
+		boolean sameTransaction = isSameTransaction(callId, cSeqNumber, cSeqMethod, "INVITE");
+		if (code >= 300 && stateB == InviteState.COMPLETED && sameTransaction) {
 			System.out.println("[Proxy] Error " + code + " repetido de B: se reenvia el ACK a B");
 			sendAckToB();
 			return;
 		}
-		boolean ours = callId.equals(inviteCallId)
+		boolean ours = sameTransaction
 				&& (stateB == InviteState.CALLING || stateB == InviteState.PROCEEDING);
 		if (!ours) {
 			System.err.println("Unexpected message, throwing away");
@@ -190,6 +202,7 @@ public class ProxyTransactionLayer {
 			if (looseRouting) {
 				// La llamada queda establecida y el proxy sigue en ella.
 				callInProgressId = inviteCallId;
+				callInProgressCSeq = inviteCSeq;
 				callerUri = inviteToB.getFromUri();
 			}
 			endInvite();
@@ -216,11 +229,13 @@ public class ProxyTransactionLayer {
 	 * llamada en curso.
 	 */
 	private void onAck(ACKMessage ack) throws IOException {
-		if (stateA == InviteState.COMPLETED && ack.getCallId().equals(inviteCallId)) {
+		if (stateA == InviteState.COMPLETED
+				&& isSameTransaction(ack.getCallId(), ack.getcSeqNumber(), ack.getcSeqStr(), "ACK")) {
 			cancelTimer(retransmitTimerA);
 			setStateA(InviteState.TERMINATED);
 			tryEndInvite();
-		} else if (ack.getCallId().equals(callInProgressId) && userLayer.isMyRoute(ack.getRoute())) {
+		} else if (ack.getCallId().equals(callInProgressId) && ack.getcSeqNumber().equals(callInProgressCSeq)
+				&& "ACK".equals(ack.getcSeqStr()) && userLayer.isMyRoute(ack.getRoute())) {
 			// El ACK del 200 siempre lo envia el llamante: va hacia B.
 			userLayer.forwardAck(ack, addressB, portB);
 		} else {
@@ -240,6 +255,7 @@ public class ProxyTransactionLayer {
 			System.err.println("Unexpected message, throwing away");
 			return;
 		}
+		byeCSeq = bye.getcSeqNumber();
 		if (bye.getFromUri().equals(callerUri)) {
 			userLayer.forwardBye(bye, addressB, portB);
 		} else {
@@ -253,7 +269,7 @@ public class ProxyTransactionLayer {
 	 * reenvia a quien colgo y la llamada termina: el proxy queda libre.
 	 */
 	private void onByeOk(OKMessage ok) throws IOException {
-		if (!ok.getCallId().equals(callInProgressId)) {
+		if (!ok.getCallId().equals(callInProgressId) || !ok.getcSeqNumber().equals(byeCSeq)) {
 			System.err.println("Unexpected message, throwing away");
 			return;
 		}
@@ -266,9 +282,10 @@ public class ProxyTransactionLayer {
 	// =========================================================================
 
 	/** Transaccion con A: el INVITE se acepta. Pasa a Proceeding y se envia el 100 Trying a A. */
-	public synchronized void acceptInvite(String callId, SIPMessage trying, String addressA, int portA)
-			throws IOException {
+	public synchronized void acceptInvite(String callId, String cSeqNumber, SIPMessage trying, String addressA,
+			int portA) throws IOException {
 		inviteCallId = callId;
+		inviteCSeq = cSeqNumber;
 		this.addressA = addressA;
 		this.portA = portA;
 		setStateA(InviteState.PROCEEDING);
@@ -281,18 +298,14 @@ public class ProxyTransactionLayer {
 	 * y se entra en Completed: se reenvia cada 200 ms hasta el ACK de A, y a 1 s
 	 * se pasa a Terminated.
 	 */
-	public synchronized void rejectInvite(String callId, SIPMessage error, String addressA, int portA)
-			throws IOException {
+	public synchronized void rejectInvite(String callId, String cSeqNumber, SIPMessage error, String addressA,
+			int portA) throws IOException {
 		inviteCallId = callId;
+		inviteCSeq = cSeqNumber;
 		this.addressA = addressA;
 		this.portA = portA;
 		setStateA(InviteState.PROCEEDING);
-		// PRUEBA DE PERDIDA: si se comenta la linea siguiente, el primer envio del error
-		// (404, o el que decida un servlet) a A no sale.
-		// Que se ve: a los 200 ms aparece "[Proxy] Sin ACK de A: se reenvia la respuesta
-		// de error", el error llega a A con ese reenvio y A responde con su ACK.
-		transportLayer.send(error, addressA, portA);
-		enterCompletedA(error);
+		sendErrorToA(error);
 	}
 
 	/** Transaccion con B: el proxy reenvia el INVITE al llamado y pasa a Calling. */
@@ -326,6 +339,34 @@ public class ProxyTransactionLayer {
 	// =========================================================================
 	// Temporizadores y fin del INVITE
 	// =========================================================================
+
+	/**
+	 * true si el mensaje es de la transaccion INVITE en curso: mismo Call-ID,
+	 * mismo numero de CSeq que el INVITE y el metodo que toca (INVITE en las
+	 * respuestas de B, ACK en el ACK de A a un error). Con el Call-ID solo, una
+	 * respuesta retrasada de otra transaccion de la misma llamada pasaria por buena.
+	 */
+	private boolean isSameTransaction(String callId, String cSeqNumber, String cSeqMethod, String method) {
+		return callId.equals(inviteCallId) && cSeqNumber.equals(inviteCSeq) && method.equals(cSeqMethod);
+	}
+
+	/**
+	 * Transaccion con A: primer envio de un error que genera el propio proxy (el
+	 * 404, el que decide un servlet o el 408 cuando B no contesta) y paso a
+	 * Completed, donde se reenvia hasta que llega el ACK de A. Lo usan
+	 * rejectInvite() y el temporizador de 15 s, asi que la prueba de perdida de
+	 * abajo vale para los tres errores. Al estar en un metodo que declara
+	 * IOException, el codigo sigue compilando con la linea comentada.
+	 */
+	private void sendErrorToA(SIPMessage error) throws IOException {
+		// PRUEBA DE PERDIDA: si se comenta la linea siguiente, el primer envio a A de un
+		// error del proxy (404, el que decida un servlet o el 408 cuando B no contesta)
+		// no sale.
+		// Que se ve: a los 200 ms aparece "[Proxy] Sin ACK de A: se reenvia la respuesta
+		// de error", el error llega a A con ese reenvio y A responde con su ACK.
+		transportLayer.send(error, addressA, portA);
+		enterCompletedA(error);
+	}
 
 	/**
 	 * Transaccion con A: le hemos enviado un error. Completed: el error se
@@ -435,14 +476,7 @@ public class ProxyTransactionLayer {
 					// A B no se le envia ACK: no ha mandado ningun error que confirmar.
 					setStateB(InviteState.TERMINATED);
 					try {
-						SIPMessage timeout = userLayer.buildRequestTimeout(inviteToB);
-						// PRUEBA DE PERDIDA: si se comenta la linea siguiente, el primer envio
-						// del 408 a A no sale.
-						// Que se ve: a los 200 ms aparece "[Proxy] Sin ACK de A: se reenvia la
-						// respuesta de error", el 408 llega a A con ese reenvio y A responde
-						// con su ACK.
-						transportLayer.send(timeout, addressA, portA);
-						enterCompletedA(timeout);
+						sendErrorToA(userLayer.buildRequestTimeout(inviteToB));
 					} catch (IOException e) {
 						System.err.println("Error enviando el 408 a A: " + e.getMessage());
 					}
@@ -494,6 +528,8 @@ public class ProxyTransactionLayer {
 		cancelTimer(byeTimer);
 		byeTimer = null;
 		callInProgressId = null;
+		callInProgressCSeq = null;
+		byeCSeq = null;
 		callerUri = null;
 		System.out.println("[Proxy] Llamada terminada: proxy libre");
 	}
@@ -515,6 +551,7 @@ public class ProxyTransactionLayer {
 		stateA = InviteState.IDLE;
 		stateB = InviteState.IDLE;
 		inviteCallId = null;
+		inviteCSeq = null;
 		inviteToB = null;
 		if (callInProgressId == null) {
 			System.out.println("[Proxy] Procesamiento del INVITE terminado: proxy libre");

@@ -232,8 +232,8 @@ public class ProxyUserLayer {
 		// La respuesta a A vuelve por donde vino el INVITE: su primera Via.
 		String[] origin = inviteMessage.getVias().get(0).split(":");
 		// El 100 se construye antes de tocar las Vias: debe llevar solo las que traia el INVITE.
-		transactionLayer.acceptInvite(inviteMessage.getCallId(), buildTrying(inviteMessage), origin[0],
-				Integer.parseInt(origin[1]));
+		transactionLayer.acceptInvite(inviteMessage.getCallId(), inviteMessage.getcSeqNumber(),
+				buildTrying(inviteMessage), origin[0], Integer.parseInt(origin[1]));
 
 		inviteMessage.addVia(myVia);
 		inviteMessage.setMaxForwards(inviteMessage.getMaxForwards() - 1);
@@ -255,8 +255,8 @@ public class ProxyUserLayer {
 	private void respondError(InviteMessage inviteMessage, int code) throws IOException {
 		// La respuesta a A vuelve por donde vino el INVITE: su primera Via.
 		String[] origin = inviteMessage.getVias().get(0).split(":");
-		transactionLayer.rejectInvite(inviteMessage.getCallId(), buildError(inviteMessage, code), origin[0],
-				Integer.parseInt(origin[1]));
+		transactionLayer.rejectInvite(inviteMessage.getCallId(), inviteMessage.getcSeqNumber(),
+				buildError(inviteMessage, code), origin[0], Integer.parseInt(origin[1]));
 	}
 
 	/**

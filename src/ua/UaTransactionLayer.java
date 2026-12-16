@@ -31,6 +31,8 @@ import mensajesSIP.TryingMessage;
  *
  * Los metodos que tocan el estado son synchronized porque los usan tres hilos:
  * el de red, el del teclado (a traves de la capa de usuario) y los temporizadores.
+ * Es el unico cerrojo del UA: la capa de usuario tambien lo coge para cada
+ * comando de teclado y para su temporizador de 10 s.
  */
 public class UaTransactionLayer {
 	/** Cada cuanto se reenvia el REGISTER mientras el proxy no contesta (ms). */
@@ -58,6 +60,8 @@ public class UaTransactionLayer {
 	private boolean caller = false;
 	/** Call-ID de la transaccion en curso: lo que llegue con otro Call-ID no es de esta llamada. */
 	private String inviteCallId = null;
+	/** Numero de CSeq del INVITE de la transaccion en curso. Con el Call-ID identifica sus respuestas y su ACK. */
+	private String inviteCSeq = null;
 	/** Llamante: el INVITE que enviamos. De el salen los campos del ACK a un error. */
 	private InviteMessage sentInvite = null;
 	/** Llamado: a donde van nuestras respuestas, que es la primera Via del INVITE (el proxy). */
@@ -93,15 +97,20 @@ public class UaTransactionLayer {
 		} else if (sipMessage instanceof NotFoundMessage) {
 			onNotFound((NotFoundMessage) sipMessage);
 		} else if (sipMessage instanceof RequestTimeoutMessage) {
-			onErrorResponse(((RequestTimeoutMessage) sipMessage).getCallId(), 408);
+			RequestTimeoutMessage timeout = (RequestTimeoutMessage) sipMessage;
+			onErrorResponse(timeout.getCallId(), timeout.getcSeqNumber(), timeout.getcSeqStr(), 408);
 		} else if (sipMessage instanceof BusyHereMessage) {
-			onErrorResponse(((BusyHereMessage) sipMessage).getCallId(), 486);
+			BusyHereMessage busy = (BusyHereMessage) sipMessage;
+			onErrorResponse(busy.getCallId(), busy.getcSeqNumber(), busy.getcSeqStr(), 486);
 		} else if (sipMessage instanceof ServiceUnavailableMessage) {
-			onErrorResponse(((ServiceUnavailableMessage) sipMessage).getCallId(), 503);
+			ServiceUnavailableMessage unavailable = (ServiceUnavailableMessage) sipMessage;
+			onErrorResponse(unavailable.getCallId(), unavailable.getcSeqNumber(), unavailable.getcSeqStr(), 503);
 		} else if (sipMessage instanceof TryingMessage) {
-			onProvisional(((TryingMessage) sipMessage).getCallId(), false);
+			TryingMessage trying = (TryingMessage) sipMessage;
+			onProvisional(trying.getCallId(), trying.getcSeqNumber(), trying.getcSeqStr(), false);
 		} else if (sipMessage instanceof RingingMessage) {
-			onProvisional(((RingingMessage) sipMessage).getCallId(), true);
+			RingingMessage ringing = (RingingMessage) sipMessage;
+			onProvisional(ringing.getCallId(), ringing.getcSeqNumber(), ringing.getcSeqStr(), true);
 		} else if (sipMessage instanceof InviteMessage) {
 			onInvite((InviteMessage) sipMessage);
 		} else if (sipMessage instanceof ACKMessage) {
@@ -136,7 +145,7 @@ public class UaTransactionLayer {
 				userLayer.onRegisterNotFound(notFound);
 			}
 		} else {
-			onErrorResponse(notFound.getCallId(), 404);
+			onErrorResponse(notFound.getCallId(), notFound.getcSeqNumber(), notFound.getcSeqStr(), 404);
 		}
 	}
 
@@ -200,18 +209,38 @@ public class UaTransactionLayer {
 	// Transaccion INVITE como llamante
 	// =========================================================================
 
-	/** Llamante: envia el INVITE al proxy y la transaccion pasa a Calling. */
-	public synchronized void call(InviteMessage inviteMessage) throws IOException {
+	/**
+	 * true si no hay ninguna transaccion INVITE en curso. Tras un error la
+	 * transaccion sigue en Completed un tiempo (como llamante, 1 s; como llamado,
+	 * hasta el ACK y como mucho 1 s), aunque para el usuario la llamada ya haya
+	 * terminado. Mientras tanto no se puede empezar otra.
+	 */
+	public synchronized boolean isInviteIdle() {
+		return inviteState == InviteState.IDLE;
+	}
+
+	/**
+	 * Llamante: envia el INVITE al proxy y la transaccion pasa a Calling.
+	 * Devuelve false, sin enviar nada, si la transaccion anterior no ha terminado
+	 * (por ejemplo, sigue en Completed tras un error): empezar otra pisaria su
+	 * estado y su Call-ID, y el ACK a un error reenviado ya no saldria.
+	 */
+	public synchronized boolean call(InviteMessage inviteMessage) throws IOException {
+		if (inviteState != InviteState.IDLE) {
+			return false;
+		}
 		caller = true;
 		inviteCallId = inviteMessage.getCallId();
+		inviteCSeq = inviteMessage.getcSeqNumber();
 		sentInvite = inviteMessage;
 		setInviteState(InviteState.CALLING);
 		transportLayer.sendToProxy(inviteMessage);
+		return true;
 	}
 
 	/** Llamante: true si la respuesta es de nuestro INVITE y todavia esperamos la respuesta final. */
-	private boolean isResponseToOurInvite(String callId) {
-		return caller && callId.equals(inviteCallId)
+	private boolean isResponseToOurInvite(String callId, String cSeqNumber, String cSeqMethod) {
+		return caller && isSameTransaction(callId, cSeqNumber, cSeqMethod, "INVITE")
 				&& (inviteState == InviteState.CALLING || inviteState == InviteState.PROCEEDING);
 	}
 
@@ -219,8 +248,8 @@ public class UaTransactionLayer {
 	 * Llamante: llega un 100 Trying o un 180 Ringing. Desde Calling se pasa a
 	 * Proceeding; en Proceeding el estado no cambia. Del 180 se avisa al usuario.
 	 */
-	private void onProvisional(String callId, boolean ringing) {
-		if (!isResponseToOurInvite(callId)) {
+	private void onProvisional(String callId, String cSeqNumber, String cSeqMethod, boolean ringing) {
+		if (!isResponseToOurInvite(callId, cSeqNumber, cSeqMethod)) {
 			System.err.println("Unexpected message, throwing away");
 			return;
 		}
@@ -238,7 +267,7 @@ public class UaTransactionLayer {
 	 * usuario, directamente al llamado.
 	 */
 	private void onFinalOk(OKMessage ok) throws IOException {
-		if (!isResponseToOurInvite(ok.getCallId())) {
+		if (!isResponseToOurInvite(ok.getCallId(), ok.getcSeqNumber(), ok.getcSeqStr())) {
 			System.err.println("Unexpected message, throwing away");
 			return;
 		}
@@ -253,13 +282,14 @@ public class UaTransactionLayer {
 	 * vuelve a llegar estando en Completed, es que nuestro ACK se perdio y el
 	 * otro lado lo esta reenviando: se manda el ACK otra vez.
 	 */
-	private void onErrorResponse(String callId, int code) throws IOException {
-		if (caller && inviteState == InviteState.COMPLETED && callId.equals(inviteCallId)) {
+	private void onErrorResponse(String callId, String cSeqNumber, String cSeqMethod, int code) throws IOException {
+		if (caller && inviteState == InviteState.COMPLETED
+				&& isSameTransaction(callId, cSeqNumber, cSeqMethod, "INVITE")) {
 			System.out.println("Error " + code + " repetido: se reenvia el ACK");
 			sendAckForError();
 			return;
 		}
-		if (!isResponseToOurInvite(callId)) {
+		if (!isResponseToOurInvite(callId, cSeqNumber, cSeqMethod)) {
 			System.err.println("Unexpected message, throwing away");
 			return;
 		}
@@ -317,6 +347,7 @@ public class UaTransactionLayer {
 		}
 		caller = false;
 		inviteCallId = inviteMessage.getCallId();
+		inviteCSeq = inviteMessage.getcSeqNumber();
 		// Las respuestas vuelven por donde vino el INVITE: su primera Via.
 		String[] via = inviteMessage.getVias().get(0).split(":");
 		responseAddress = via[0];
@@ -372,7 +403,8 @@ public class UaTransactionLayer {
 	 * que va de extremo a extremo) y se le pasa a la capa de usuario.
 	 */
 	private void onAck(ACKMessage ack) {
-		if (!caller && inviteState == InviteState.COMPLETED && ack.getCallId().equals(inviteCallId)) {
+		if (!caller && inviteState == InviteState.COMPLETED
+				&& isSameTransaction(ack.getCallId(), ack.getcSeqNumber(), ack.getcSeqStr(), "ACK")) {
 			setInviteState(InviteState.TERMINATED);
 			endInviteTransaction();
 		} else {
@@ -405,6 +437,16 @@ public class UaTransactionLayer {
 	// Partes comunes de la transaccion INVITE
 	// =========================================================================
 
+	/**
+	 * true si el mensaje es de la transaccion INVITE en curso: mismo Call-ID,
+	 * mismo numero de CSeq que el INVITE y el metodo que toca (INVITE en las
+	 * respuestas, ACK en el ACK a un error). Con el Call-ID solo, una respuesta
+	 * retrasada de otra transaccion de la misma llamada pasaria por buena.
+	 */
+	private boolean isSameTransaction(String callId, String cSeqNumber, String cSeqMethod, String method) {
+		return callId.equals(inviteCallId) && cSeqNumber.equals(inviteCSeq) && method.equals(cSeqMethod);
+	}
+
 	/** Al cabo de 1 s en Completed se pasa a Terminated, haya llegado el ACK o no. */
 	private void startCompletedTimer() {
 		completedTimer = new Timer("ua-completed", true);
@@ -434,6 +476,7 @@ public class UaTransactionLayer {
 		}
 		inviteState = InviteState.IDLE;
 		inviteCallId = null;
+		inviteCSeq = null;
 	}
 
 	/** Cambia el estado de la transaccion y lo imprime, como pide el enunciado. */
@@ -452,8 +495,9 @@ public class UaTransactionLayer {
 	 * INVITE: el ACK del 200, el BYE y su 200 OK (sin loose routing van de
 	 * extremo a extremo) y el 486 a una segunda llamada.
 	 *
-	 * No es synchronized a proposito: lo usa el hilo del teclado, y asi nunca
-	 * se queda esperando al hilo de red.
+	 * No es synchronized porque no toca el estado de la transaccion: solo envia.
+	 * Ademas, quien lo llama (un comando de teclado o un mensaje de la red) ya
+	 * tiene el cerrojo.
 	 */
 	public void sendDirect(SIPMessage message, String address, int port) throws IOException {
 		transportLayer.send(message, address, port);
